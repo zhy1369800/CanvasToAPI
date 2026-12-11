@@ -12,6 +12,7 @@
 const AudioConverter = require("../utils/AudioConverter");
 const EdgeTtsService = require("../utils/EdgeTtsService");
 const FormatConverter = require("./FormatConverter");
+const LoggingService = require("../utils/LoggingService");
 const { isUserAbortedError } = require("../utils/CustomErrors");
 const { QueueClosedError, QueueTimeoutError } = require("../utils/MessageQueue");
 
@@ -3058,6 +3059,7 @@ class RequestHandler {
         }
 
         this.formatConverter.ensureServerSideToolInvocations(bodyObj, "[Proxy]");
+        this.formatConverter.ensureGoogleSearchGroundingInstruction(bodyObj, "[Proxy]");
 
         // Apply safety settings for native Google requests (only if not already provided)
         if (req.method === "POST" && bodyObj && bodyObj.contents && !bodyObj.safetySettings) {
@@ -3113,12 +3115,14 @@ class RequestHandler {
                 `[Request] Forwarding request #${proxyRequest.request_id} via session ${this._describeSession(sessionId)}` +
                     ` (attempt=${proxyRequest.request_attempt_id}, usage=${usageCount})`
             );
-            connection.send(
-                JSON.stringify({
-                    event_type: "proxy_request",
-                    ...proxyRequest,
-                })
-            );
+            const payload = {
+                event_type: "proxy_request",
+                ...proxyRequest,
+            };
+            if (LoggingService.isDebugEnabled()) {
+                this.logger.debug(`[UpstreamPayload] ${JSON.stringify(payload, null, 2)}`);
+            }
+            connection.send(JSON.stringify(payload));
         } else {
             throw new Error(
                 `Unable to forward request: No WebSocket connection found for session ${this._describeSession(sessionId)}`

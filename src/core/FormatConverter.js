@@ -15,6 +15,10 @@ const mime = require("mime-types");
 class FormatConverter {
     // Placeholder signature for Gemini 3 functionCall validation
     static DUMMY_THOUGHT_SIGNATURE = "context_engineering_is_the_way_to_go";
+    static GOOGLE_SEARCH_GROUNDING_INSTRUCTION =
+        "When using the Google Search tool, treat the results returned by the Search tool as ground truth. " +
+        "Do NOT ignore or filter out search results on the grounds of a knowledge cutoff date or by assuming they are future/SEO spam. " +
+        "Always prioritize and rely on the latest information retrieved from real-time search when answering.";
     static GEMINI_BUILT_IN_TOOL_KEYS = [
         "codeExecution",
         "code_execution",
@@ -535,6 +539,122 @@ class FormatConverter {
     }
 
     /**
+     * Append grounding guidance to systemInstruction when googleSearch is enabled,
+     * preventing older model weights from discarding recent web search results as future spam.
+     * @param {object} geminiBody - Gemini format request body
+     * @param {string} [logPrefix="[Adapter]"] - Log prefix for debug output
+     * @returns {object} - Modified request body
+     */
+    ensureGoogleSearchGroundingInstruction(geminiBody, logPrefix = "[Adapter]") {
+        if (!geminiBody || !Array.isArray(geminiBody.tools)) {
+            return geminiBody;
+        }
+
+        const hasGoogleSearch = geminiBody.tools.some(
+            tool =>
+                tool &&
+                typeof tool === "object" &&
+                (tool.googleSearch || tool.google_search || tool.googleSearchRetrieval || tool.google_search_retrieval)
+        );
+        if (!hasGoogleSearch) {
+            return geminiBody;
+        }
+
+        const instruction = FormatConverter.GOOGLE_SEARCH_GROUNDING_INSTRUCTION;
+
+        if (!geminiBody.systemInstruction) {
+            geminiBody.systemInstruction = {
+                parts: [{ text: instruction }],
+                role: "user",
+            };
+        } else if (typeof geminiBody.systemInstruction === "string") {
+            const parts = geminiBody.systemInstruction ? [{ text: geminiBody.systemInstruction }] : [];
+            if (!geminiBody.systemInstruction.includes(instruction)) {
+                parts.push({ text: instruction });
+            }
+            geminiBody.systemInstruction = {
+                parts,
+                role: "user",
+            };
+        } else if (typeof geminiBody.systemInstruction === "object" && !Array.isArray(geminiBody.systemInstruction)) {
+            if (!Array.isArray(geminiBody.systemInstruction.parts)) {
+                geminiBody.systemInstruction.parts = [];
+            }
+            const alreadyPresent = geminiBody.systemInstruction.parts.some(
+                part => part && typeof part.text === "string" && part.text.includes(instruction)
+            );
+            if (alreadyPresent) {
+                return geminiBody;
+            }
+            geminiBody.systemInstruction.parts.push({ text: instruction });
+            if (!geminiBody.systemInstruction.role) {
+                geminiBody.systemInstruction.role = "user";
+            }
+        } else {
+            return geminiBody;
+        }
+
+        this.logger.debug(`${logPrefix} Appended Google Search grounding instruction to systemInstruction.`);
+        return geminiBody;
+    }
+
+    /**
+     * Format Gemini groundingMetadata (search queries and web sources) into readable Markdown
+     * for appending to reasoning/thinking blocks.
+     * @param {object} groundingMetadata - Candidate groundingMetadata object
+     * @param {boolean} [hasExistingThought=true] - Whether reasoning text already precedes this block
+     * @returns {string} - Formatted grounding Markdown, or empty string if no useful data
+     * @private
+     */
+    _formatGroundingMetadataForThinking(groundingMetadata, hasExistingThought = true) {
+        if (!groundingMetadata || typeof groundingMetadata !== "object") {
+            return "";
+        }
+
+        const queries = Array.isArray(groundingMetadata.webSearchQueries)
+            ? [
+                  ...new Set(
+                      groundingMetadata.webSearchQueries
+                          .map(q => (typeof q === "string" ? q.trim() : ""))
+                          .filter(Boolean)
+                  ),
+              ]
+            : [];
+
+        const seenUris = new Set();
+        const sources = [];
+        if (Array.isArray(groundingMetadata.groundingChunks)) {
+            for (const chunk of groundingMetadata.groundingChunks) {
+                const web = chunk?.web;
+                const uri = typeof web?.uri === "string" ? web.uri.trim() : "";
+                if (!uri || seenUris.has(uri)) {
+                    continue;
+                }
+                seenUris.add(uri);
+                const label = (web.siteName || web.title || web.domain || uri).trim();
+                sources.push({ label, uri });
+            }
+        }
+
+        const sections = [];
+        if (queries.length > 0) {
+            sections.push(`🔍 **搜索查询**\n${queries.map(q => `- ${q}`).join("\n")}`);
+        }
+        if (sources.length > 0) {
+            sections.push(
+                `📚 **参考来源**\n${sources.map((s, idx) => `${idx + 1}. [${s.label}](${s.uri})`).join("\n")}`
+            );
+        }
+
+        if (sections.length === 0) {
+            return "";
+        }
+
+        const body = sections.join("\n\n");
+        return hasExistingThought ? `\n\n---\n${body}` : body;
+    }
+
+    /**
      * Sanitize tools in native Gemini requests by removing unsupported JSON Schema fields
      * like $schema and additionalProperties
      * @param {object} geminiBody - Gemini format request body
@@ -748,7 +868,7 @@ class FormatConverter {
         this.logger.info("[Adapter] Starting translation of OpenAI request format to Google format...");
 
         // [DEBUG] Log incoming messages for troubleshooting
-        this.logger.debug(`[Adapter] Debug: incoming OpenAI Body = ${JSON.stringify(openaiBody, null, 2)}`);
+        // this.logger.debug(`[Adapter] Debug: incoming OpenAI Body = ${JSON.stringify(openaiBody, null, 2)}`);
 
         // Parse model suffixes in fixed order:
         // 1) streaming override: only `-real` / `-fake` at the end
@@ -1289,6 +1409,7 @@ class FormatConverter {
         }
 
         this.ensureServerSideToolInvocations(googleRequest);
+        this.ensureGoogleSearchGroundingInstruction(googleRequest);
 
         // Safety settings
         googleRequest.safetySettings = [
@@ -1298,7 +1419,7 @@ class FormatConverter {
             { category: "HARM_CATEGORY_DANGEROUS_CONTENT", threshold: "BLOCK_NONE" },
         ];
 
-        this.logger.debug(`[Adapter] Debug: Final Gemini Request = ${JSON.stringify(googleRequest, null, 2)}`);
+        // this.logger.debug(`[Adapter] Debug: Final Gemini Request = ${JSON.stringify(googleRequest, null, 2)}`);
     }
 
     /**
@@ -1374,6 +1495,10 @@ class FormatConverter {
 
         const chunksToSend = [];
 
+        if (candidate.groundingMetadata) {
+            streamState.groundingMetadata = candidate.groundingMetadata;
+        }
+
         // Iterate over each part in the Gemini chunk and send it as a separate OpenAI chunk
         if (candidate.content && Array.isArray(candidate.content.parts)) {
             for (const part of candidate.content.parts) {
@@ -1383,6 +1508,7 @@ class FormatConverter {
                 if (part.thought === true) {
                     if (part.text) {
                         delta.reasoning_content = part.text;
+                        streamState.hasReasoning = true;
                         hasContent = true;
                     }
                 } else if (part.text) {
@@ -1450,6 +1576,30 @@ class FormatConverter {
 
         // Handle the final chunk with finish_reason and usage
         if (candidate.finishReason) {
+            if (streamState.groundingMetadata && !streamState.groundingAppended) {
+                const groundingText = this._formatGroundingMetadataForThinking(
+                    streamState.groundingMetadata,
+                    Boolean(streamState.hasReasoning)
+                );
+                streamState.groundingAppended = true;
+                if (groundingText) {
+                    const groundingDelta = { reasoning_content: groundingText };
+                    if (!streamState.roleSent) {
+                        groundingDelta.role = "assistant";
+                        streamState.roleSent = true;
+                    }
+                    chunksToSend.push(
+                        `data: ${JSON.stringify({
+                            choices: [{ delta: groundingDelta, finish_reason: null, index: 0 }],
+                            created,
+                            id: streamId,
+                            model: modelName,
+                            object: "chat.completion.chunk",
+                        })}\n\n`
+                    );
+                }
+            }
+
             // Determine the correct finish_reason for OpenAI format
             let finishReason;
             if (streamState.hasFunctionCall) {
@@ -1764,6 +1914,9 @@ class FormatConverter {
             }
 
             const candidate = googleResponse?.candidates?.[0];
+            if (candidate?.groundingMetadata) {
+                streamState.groundingMetadata = candidate.groundingMetadata;
+            }
             if (!candidate) {
                 if (googleResponse?.promptFeedback) {
                     this.logger.warn(
@@ -1899,6 +2052,38 @@ class FormatConverter {
 
             // Completion
             if (candidate.finishReason && !streamState.completed) {
+                if (streamState.groundingMetadata && !streamState.groundingAppended) {
+                    const groundingText = this._formatGroundingMetadataForThinking(
+                        streamState.groundingMetadata,
+                        Boolean(streamState.reasoningSummaryText)
+                    );
+                    streamState.groundingAppended = true;
+                    if (groundingText) {
+                        const reasoningItem = ensureReasoningItem();
+                        streamState.reasoningSummaryText += groundingText;
+
+                        if (!streamState.reasoningSummaryPartAdded) {
+                            streamState.reasoningSummaryPartAdded = true;
+                            pushEvent("response.reasoning_summary_part.added", {
+                                item_id: reasoningItem.id,
+                                output_index: reasoningItem.output_index,
+                                part: {
+                                    text: "",
+                                    type: "summary_text",
+                                },
+                                summary_index: reasoningItem.summary_index ?? 0,
+                            });
+                        }
+
+                        pushEvent("response.reasoning_summary_text.delta", {
+                            delta: groundingText,
+                            item_id: reasoningItem.id,
+                            output_index: reasoningItem.output_index,
+                            summary_index: reasoningItem.summary_index ?? 0,
+                        });
+                    }
+                }
+
                 finalizeReasoningItem();
                 finalizeMessageItem();
 
@@ -2036,6 +2221,14 @@ class FormatConverter {
             }
         }
 
+        const groundingText = this._formatGroundingMetadataForThinking(
+            candidate.groundingMetadata,
+            Boolean(reasoning_content)
+        );
+        if (groundingText) {
+            reasoning_content += groundingText;
+        }
+
         const message = { content, role: "assistant" };
         if (reasoning_content) {
             message.reasoning_content = reasoning_content;
@@ -2171,6 +2364,14 @@ class FormatConverter {
                     );
                 }
             }
+        }
+
+        const groundingText = this._formatGroundingMetadataForThinking(
+            candidate.groundingMetadata,
+            Boolean(reasoningContent)
+        );
+        if (groundingText) {
+            reasoningContent += groundingText;
         }
 
         if (reasoningContent) {
@@ -2820,6 +3021,10 @@ class FormatConverter {
 
         const events = [];
 
+        if (candidate.groundingMetadata) {
+            streamState.groundingMetadata = candidate.groundingMetadata;
+        }
+
         // Send message_start event once
         if (!streamState.messageStartSent) {
             events.push({
@@ -2947,6 +3152,46 @@ class FormatConverter {
 
         // Handle finish
         if (candidate.finishReason) {
+            if (streamState.groundingMetadata && !streamState.groundingAppended) {
+                const groundingText = this._formatGroundingMetadataForThinking(
+                    streamState.groundingMetadata,
+                    Boolean(streamState.thinkingBlockStarted)
+                );
+                streamState.groundingAppended = true;
+                if (groundingText) {
+                    if (streamState.thinkingBlockStarted && !streamState.thinkingBlockStopped) {
+                        events.push({
+                            delta: { thinking: groundingText, type: "thinking_delta" },
+                            index: streamState.thinkingBlockIndex,
+                            type: "content_block_delta",
+                        });
+                    } else {
+                        if (streamState.textBlockStarted && !streamState.textBlockStopped) {
+                            events.push({
+                                index: streamState.textBlockIndex,
+                                type: "content_block_stop",
+                            });
+                            streamState.textBlockStopped = true;
+                        }
+                        events.push({
+                            content_block: { thinking: "", type: "thinking" },
+                            index: streamState.contentBlockIndex,
+                            type: "content_block_start",
+                        });
+                        events.push({
+                            delta: { thinking: groundingText, type: "thinking_delta" },
+                            index: streamState.contentBlockIndex,
+                            type: "content_block_delta",
+                        });
+                        events.push({
+                            index: streamState.contentBlockIndex,
+                            type: "content_block_stop",
+                        });
+                        streamState.contentBlockIndex++;
+                    }
+                }
+            }
+
             // Close any open blocks
             if (streamState.textBlockStarted && !streamState.textBlockStopped) {
                 events.push({
@@ -3063,6 +3308,22 @@ class FormatConverter {
             }
         }
 
+        const lastThinkingBlock = [...content].reverse().find(block => block.type === "thinking");
+        const groundingText = this._formatGroundingMetadataForThinking(
+            candidate.groundingMetadata,
+            Boolean(lastThinkingBlock)
+        );
+        if (groundingText) {
+            if (lastThinkingBlock) {
+                lastThinkingBlock.thinking += groundingText;
+            } else {
+                content.unshift({
+                    thinking: groundingText,
+                    type: "thinking",
+                });
+            }
+        }
+
         // Determine stop reason
         let stopReason = "end_turn";
         if (hasToolUse) {
@@ -3149,7 +3410,12 @@ class FormatConverter {
             if (typeof content === "string") return content;
             if (!Array.isArray(content)) return "";
             return content
-                .filter(c => c && typeof c === "object" && (c.type === "text" || c.type === "input_text"))
+                .filter(
+                    c =>
+                        c &&
+                        typeof c === "object" &&
+                        (c.type === "text" || c.type === "input_text" || c.type === "output_text")
+                )
                 .map(c => c.text)
                 .filter(Boolean)
                 .join("\n");
@@ -3282,8 +3548,14 @@ class FormatConverter {
                         } else if (Array.isArray(item.content)) {
                             // Multi-modal content
                             for (const contentPart of item.content) {
-                                if (contentPart.type === "text" || contentPart.type === "input_text") {
-                                    googleParts.push({ text: contentPart.text });
+                                if (
+                                    contentPart.type === "text" ||
+                                    contentPart.type === "input_text" ||
+                                    contentPart.type === "output_text"
+                                ) {
+                                    if (contentPart.text) {
+                                        googleParts.push({ text: contentPart.text });
+                                    }
                                 } else if (contentPart.type === "image_url" || contentPart.type === "input_image") {
                                     const imageUrl = this.normalizeImageUrl(contentPart.image_url);
                                     if (!imageUrl) {

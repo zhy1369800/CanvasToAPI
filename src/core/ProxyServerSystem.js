@@ -206,6 +206,14 @@ class ProxyServerSystem extends EventEmitter {
                     req.body = {};
                 }
 
+                if (LoggingService.isDebugEnabled()) {
+                    this.logger.debug(
+                        `[RawRequest] ${req.method} ${req.originalUrl}\n` +
+                            `Headers: ${JSON.stringify(req.headers, null, 2)}\n` +
+                            `Body: ${req.rawBody ? req.rawBody.toString("utf8") : ""}`
+                    );
+                }
+
                 next();
             });
 
