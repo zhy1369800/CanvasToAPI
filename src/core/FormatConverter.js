@@ -1089,12 +1089,32 @@ class FormatConverter {
 
         googleRequest.generationConfig = generationConfig;
 
-        // Convert OpenAI tools to Gemini functionDeclarations
+        // Convert OpenAI tools to Gemini functionDeclarations & built-in googleSearch
+        const WEB_SEARCH_TOOL_TYPES = new Set(["web_search", "web_search_preview", "google_search", "googleSearch"]);
+        let hasWebSearch = Boolean(
+            openaiBody.web_search_options &&
+            typeof openaiBody.web_search_options === "object" &&
+            !Array.isArray(openaiBody.web_search_options)
+        );
+        if (hasWebSearch) {
+            this.logger.info("[Adapter] Detected OpenAI web_search_options, mapping to Gemini googleSearch.");
+        }
+
         const openaiTools = openaiBody.tools || openaiBody.functions;
         if (openaiTools && Array.isArray(openaiTools) && openaiTools.length > 0) {
             const functionDeclarations = [];
 
             for (const tool of openaiTools) {
+                if (!tool || typeof tool !== "object") continue;
+
+                if (WEB_SEARCH_TOOL_TYPES.has(tool.type) || tool.googleSearch || tool.google_search) {
+                    hasWebSearch = true;
+                    this.logger.info(
+                        `[Adapter] Detected web search tool in OpenAI request (type: ${tool.type || "googleSearch"}), mapping to Gemini googleSearch.`
+                    );
+                    continue;
+                }
+
                 // Handle OpenAI tools format: { type: "function", function: {...} }
                 // Also handle legacy functions format: { name, description, parameters }
                 const funcDef = tool.function || tool;
@@ -1122,24 +1142,49 @@ class FormatConverter {
             }
         }
 
+        const ensureGoogleSearchTool = () => {
+            if (!googleRequest.tools) {
+                googleRequest.tools = [];
+            }
+            if (!googleRequest.tools.some(t => t && typeof t === "object" && t.googleSearch)) {
+                googleRequest.tools.push({ googleSearch: {} });
+            }
+        };
+
+        if (hasWebSearch) {
+            ensureGoogleSearchTool();
+        }
+
         // Convert OpenAI tool_choice to Gemini toolConfig.functionCallingConfig
         const toolChoice = openaiBody.tool_choice || openaiBody.function_call;
         if (toolChoice) {
             const functionCallingConfig = {};
 
-            if (toolChoice === "auto") {
-                functionCallingConfig.mode = "AUTO";
-            } else if (toolChoice === "none") {
-                functionCallingConfig.mode = "NONE";
-            } else if (toolChoice === "required") {
-                functionCallingConfig.mode = "ANY";
-            } else if (typeof toolChoice === "object") {
-                // Handle { type: "function", function: { name: "xxx" } }
-                // or legacy { name: "xxx" }
-                const funcName = toolChoice.function?.name || toolChoice.name;
-                if (funcName) {
+            if (typeof toolChoice === "string") {
+                if (toolChoice === "auto") {
+                    functionCallingConfig.mode = "AUTO";
+                } else if (toolChoice === "none") {
+                    functionCallingConfig.mode = "NONE";
+                } else if (toolChoice === "required") {
                     functionCallingConfig.mode = "ANY";
-                    functionCallingConfig.allowedFunctionNames = [funcName];
+                } else if (WEB_SEARCH_TOOL_TYPES.has(toolChoice)) {
+                    ensureGoogleSearchTool();
+                    this.logger.info(`[Adapter] Detected tool_choice=${toolChoice}, enabling Gemini googleSearch.`);
+                }
+            } else if (typeof toolChoice === "object") {
+                if (WEB_SEARCH_TOOL_TYPES.has(toolChoice.type)) {
+                    ensureGoogleSearchTool();
+                    this.logger.info(
+                        `[Adapter] Detected tool_choice.type=${toolChoice.type}, enabling Gemini googleSearch.`
+                    );
+                } else {
+                    // Handle { type: "function", function: { name: "xxx" } }
+                    // or legacy { name: "xxx" }
+                    const funcName = toolChoice.function?.name || toolChoice.name;
+                    if (funcName) {
+                        functionCallingConfig.mode = "ANY";
+                        functionCallingConfig.allowedFunctionNames = [funcName];
+                    }
                 }
             }
 
